@@ -187,6 +187,24 @@ func TestInputFactorTwice(t *testing.T) {
 	}
 }
 
+// Prompts go to stderr. Nothing is printed on stdout while a factor or a
+// password is typed, the stream carries a command's result alone.
+func TestInputKeepsStdoutClean(t *testing.T) {
+	out := captureStdout(t, func() {
+		feedStdin(t, "abc\ndef\nabc\nabc\npw\n", func() {
+			if got, err := inputPincodeTwice(); err != nil || string(got) != "abc" {
+				t.Errorf("got %q, %v expected abc", string(got), err)
+			}
+			if got, err := inputPassword(); err != nil || got != "pw" {
+				t.Errorf("got %q, %v expected pw", got, err)
+			}
+		})
+	})
+	if out != "" {
+		t.Errorf("got %q expected nothing on stdout", out)
+	}
+}
+
 // Every flag reads the same by its short name as by its long one, see flag.go.
 // A bare FlagSet is used here, so the copying of values between names, which
 // the library does on parsing, doesn't help.
@@ -243,7 +261,8 @@ func TestFlagNotSet(t *testing.T) {
 	}
 }
 
-// feedStdin runs do with text on stdin, and gives what was printed on stdout.
+// feedStdin runs do with text on stdin, and gives what was printed on stderr,
+// where the prompts go.
 func feedStdin(t *testing.T, text string, do func()) string {
 	t.Helper()
 
@@ -260,19 +279,34 @@ func feedStdin(t *testing.T, text string, do func()) string {
 	os.Stdin = r
 	defer func() { os.Stdin = original }()
 
-	return captureStdout(t, do)
+	return captureStderr(t, do)
 }
 
 // captureStdout runs do, and gives what it printed on stdout.
 func captureStdout(t *testing.T, do func()) string {
 	t.Helper()
 
-	original := os.Stdout
+	return capture(t, &os.Stdout, do)
+}
+
+// captureStderr runs do, and gives what it printed on stderr.
+func captureStderr(t *testing.T, do func()) string {
+	t.Helper()
+
+	return capture(t, &os.Stderr, do)
+}
+
+// capture runs do with stream replaced by a pipe, and gives what was written
+// to it.
+func capture(t *testing.T, stream **os.File, do func()) string {
+	t.Helper()
+
+	original := *stream
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Stdout = w
+	*stream = w
 
 	done := make(chan string)
 	go func() {
@@ -283,6 +317,6 @@ func captureStdout(t *testing.T, do func()) string {
 
 	do()
 	w.Close()
-	os.Stdout = original
+	*stream = original
 	return <-done
 }

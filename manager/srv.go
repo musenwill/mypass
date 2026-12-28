@@ -44,10 +44,24 @@ type SrvApi interface {
 	// ResetKey re-encrypts everything with the new factors. The token must be
 	// unlocked first, the change lands on disk with the next Save.
 	ResetKey(newPincode, newToken []byte) error
-	// Upgrade turns a v1 store into v2, keeping the pincode and the token. It
-	// returns where the v1 store is kept as a backup.
-	Upgrade(pincode, token []byte) (string, error)
+	// Upgrade turns a v1 store into v2, keeping the pincode and the token. The
+	// v1 store is kept as a backup, and the records that didn't make it are
+	// told, see UpgradeResult.
+	Upgrade(pincode, token []byte) (*UpgradeResult, error)
 	Save() error
+}
+
+// UpgradeResult is what an upgrade made of the records of a v1 store.
+type UpgradeResult struct {
+	// Backup is where the v1 store is kept.
+	Backup string
+	// Records is how many records the v1 store had.
+	Records int
+	// Skipped are the records the token doesn't open. They are left out of the
+	// v2 store, the backup keeps them.
+	Skipped []*data.Record
+	// Untext are the records whose password isn't printable text, kept as it is.
+	Untext []*data.Record
 }
 
 type impl struct {
@@ -345,33 +359,34 @@ func (p *impl) ResetKey(newPincode, newToken []byte) error {
 	return p.reseal(plain, newPincode, newToken)
 }
 
-func (p *impl) Upgrade(pincode, token []byte) (string, error) {
+func (p *impl) Upgrade(pincode, token []byte) (*UpgradeResult, error) {
 	content, err := os.ReadFile(p.passPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", errs.Uninited
+			return nil, errs.Uninited
 		}
-		return "", err
+		return nil, err
 	}
 	if stateOf(content) != Legacy {
-		return "", errs.InvalidFormat
+		return nil, errs.InvalidFormat
 	}
 
-	records, err := readLegacy(content, pincode, token)
+	records, skipped, untext, err := readLegacy(content, pincode, token)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := p.reseal(records, pincode, token); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	// keep the v1 file before the v2 one takes its place
 	backup := p.passPath + legacyBackupSuffix
 	if err := writeFileAtomic(backup, content); err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return backup, p.Save()
+	result := &UpgradeResult{Backup: backup, Records: len(records) + len(skipped), Skipped: skipped, Untext: untext}
+	return result, p.Save()
 }
 
 // reseal seals the records, given with plaintext passwords, into a new store
@@ -475,29 +490,51 @@ func openPassword(tokenKey []byte, record *data.Record) ([]byte, error) {
 	return password, nil
 }
 
-// readLegacy decrypts a v1 store, and gives its records with plaintext passwords.
-func readLegacy(content, pincode, token []byte) ([]*data.Record, error) {
+// readLegacy decrypts a v1 store, and gives its records with plaintext
+// passwords, apart from the ones the token doesn't open and the ones whose
+// password isn't printable text.
+//
+// v1 has no integrity check, and its put sealed a password with whatever token
+// was typed, so the token is judged by what it does to the store as a whole,
+// not record by record. It is the right one when it opens every record into
+// text, or at least three records and the half of the store: a wrong token
+// opens a record into text about once in 150, that many don't come by chance.
+// A password with keys typed while the input was hidden doesn't open into text
+// either, so the records the token opens are given with their bytes as they
+// are, and untext tells which they are.
+func readLegacy(content, pincode, token []byte) (records, skipped, untext []*data.Record, err error) {
 	plain, err := decryptFromBase64(util.NewLegacyCrypto(pincode), strings.TrimSpace(string(content)))
 	if err != nil {
-		return nil, errs.InvalidPincode
+		return nil, nil, nil, errs.InvalidPincode
 	}
 
 	store, err := data.NewLegacy(string(plain))
 	if err != nil {
-		return nil, errs.InvalidPincode
+		return nil, nil, nil, errs.InvalidPincode
 	}
 
-	records := store.GetRecords()
-	for _, r := range records {
+	var text int
+	for _, r := range store.GetRecords() {
 		password, err := decryptFromBase64(util.NewLegacyHMacCrypto([]byte(r.Title), token), r.Password)
-		if err != nil || !printable(password) {
-			// v1 has no integrity check, a wrong token may decrypt into garbage
-			return nil, errs.InvalidToken
+		if err != nil {
+			// sealed with another token, a mistyped one on a put perhaps
+			skipped = append(skipped, r)
+			continue
 		}
 		r.Password = string(password)
+		records = append(records, r)
+		if printable(password) {
+			text++
+		} else {
+			untext = append(untext, r)
+		}
 	}
 
-	return records, nil
+	total := len(records) + len(skipped)
+	if text != total && (text < 3 || text*2 < total) {
+		return nil, nil, nil, errs.InvalidToken
+	}
+	return records, skipped, untext, nil
 }
 
 // printable tells whether content can be a password typed by a user.

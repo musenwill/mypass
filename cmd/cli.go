@@ -59,7 +59,8 @@ var (
 
 func New() *cli.App {
 	app := cli.NewApp()
-	app.ErrWriter = os.Stdout
+	// errors aren't a result of a command, stdout carries results alone
+	app.ErrWriter = os.Stderr
 	app.EnableBashCompletion = true
 	app.Name = Name
 	app.Usage = "A terminal password manager"

@@ -15,8 +15,9 @@ import (
 )
 
 var (
-	testPincode = []byte("pin")
-	testToken   = []byte("token")
+	testPincode  = []byte("pin")
+	testToken    = []byte("token")
+	anotherToken = []byte("another token")
 
 	// cheap enough for tests, the params live in the store file anyway
 	fastKdf = util.KdfParams{Name: "argon2id", Memory: 8, Time: 1, Threads: 1}
@@ -334,12 +335,15 @@ func TestUpgrade(t *testing.T) {
 		t.Error("got a backup expected none on failure")
 	}
 
-	backup, err := srv.Upgrade(testPincode, testToken)
+	result, err := srv.Upgrade(testPincode, testToken)
 	must(t, err)
-	if act, exp := backup, srv.passPath+legacyBackupSuffix; act != exp {
+	if act, exp := result.Backup, srv.passPath+legacyBackupSuffix; act != exp {
 		t.Errorf("got %v expected the backup at %v", act, exp)
 	}
-	if content := read(t, backup); string(content) != legacyStoreV1 {
+	if act, exp := result.Records, 7; act != exp || len(result.Skipped) != 0 || len(result.Untext) != 0 {
+		t.Errorf("got %v records, %v skipped, %v untext expected %v and neither", result.Records, result.Skipped, result.Untext, exp)
+	}
+	if content := read(t, result.Backup); string(content) != legacyStoreV1 {
 		t.Error("got a changed backup expected the v1 store as it was")
 	}
 	assertState(t, srv, Current)
@@ -386,6 +390,89 @@ func TestUpgrade(t *testing.T) {
 	// there is nothing left to upgrade
 	if _, err := srv.Upgrade(testPincode, testToken); err == nil {
 		t.Error("got no err expected nothing to upgrade on a v2 store")
+	}
+}
+
+// v1 sealed a password with whatever token was typed on the put, so a version
+// can be under another token. And keys typed while the input was hidden ended
+// up in passwords. Such records are told apart, they don't stop the upgrade.
+func TestUpgradeOfAMixedStore(t *testing.T) {
+	srv := &impl{passPath: filepath.Join(t.TempDir(), "pass"), kdf: fastKdf}
+	must(t, os.WriteFile(srv.passPath, []byte(legacyStore([]string{
+		legacyRow("me", "qq", testToken, "admin"),
+		legacyRow("me", "wx", testToken, "admin"),
+		legacyRow("me", "mail", testToken, "admin"),
+		// a put with a mistyped token
+		legacyRow("me", "qq", anotherToken, "admin0"),
+		// left, left, enter
+		legacyRow("me", "hub", testToken, "admin\x1b[D\x1b[D"),
+	})), 0600))
+
+	result, err := srv.Upgrade(testPincode, testToken)
+	must(t, err)
+	if act, exp := result.Records, 5; act != exp {
+		t.Errorf("got %v records expected %v", act, exp)
+	}
+	if len(result.Skipped) != 1 || result.Skipped[0].Title != "qq" {
+		t.Errorf("got %v expected the old version of qq to be skipped", result.Skipped)
+	}
+	if len(result.Untext) != 1 || result.Untext[0].Title != "hub" || result.Untext[0].Password != "admin\x1b[D\x1b[D" {
+		t.Errorf("got %v expected the password of hub with its keys, as it is", result.Untext)
+	}
+
+	// the v2 store has what the token opened, byte for byte
+	again, err := reopen(srv.passPath, testPincode, testToken)
+	must(t, err)
+	if act, exp := len(again.store.GetRecords()), 4; act != exp {
+		t.Errorf("got %v records expected %v", act, exp)
+	}
+	hub, err := again.Get("hub")
+	must(t, err)
+	if act, exp := hub.Password, "admin\x1b[D\x1b[D"; act != exp {
+		t.Errorf("got %q expected %q", act, exp)
+	}
+	history, err := again.History("qq")
+	must(t, err)
+	if act, exp := len(history), 1; act != exp || history[0].Password != "admin" {
+		t.Errorf("got %v expected %v versions of qq, the one the token opens", act, exp)
+	}
+}
+
+// A few records opened into text prove little. The token is refused when it
+// opens fewer than three records, or less than the half of the store.
+func TestUpgradeRefusesAnUnprovenToken(t *testing.T) {
+	cases := map[string][]string{
+		"two of three": {
+			legacyRow("me", "qq", testToken, "admin"),
+			legacyRow("me", "wx", testToken, "admin"),
+			legacyRow("me", "mail", anotherToken, "admin"),
+		},
+		"the half of four": {
+			legacyRow("me", "qq", testToken, "admin"),
+			legacyRow("me", "wx", testToken, "admin"),
+			legacyRow("me", "mail", anotherToken, "admin"),
+			legacyRow("me", "hub", anotherToken, "admin"),
+		},
+		"one record, opened but not into text": {
+			legacyRow("me", "qq", testToken, "admin\x1b[D"),
+		},
+		"another token": {
+			legacyRow("me", "qq", anotherToken, "admin"),
+			legacyRow("me", "wx", anotherToken, "admin"),
+			legacyRow("me", "mail", anotherToken, "admin"),
+		},
+	}
+	for name, rows := range cases {
+		content := legacyStore(rows)
+		srv := &impl{passPath: filepath.Join(t.TempDir(), "pass"), kdf: fastKdf}
+		must(t, os.WriteFile(srv.passPath, []byte(content), 0600))
+
+		if _, err := srv.Upgrade(testPincode, testToken); err != errs.InvalidToken {
+			t.Errorf("got %v expected an invalid token error on %v", err, name)
+		}
+		if act := read(t, srv.passPath); string(act) != content {
+			t.Errorf("got a changed store expected the v1 store to be left alone on %v", name)
+		}
 	}
 }
 
@@ -482,6 +569,27 @@ func TestFormat(t *testing.T) {
 	if _, _, err := unpackInner([]byte("not json")); err != errs.InvalidFormat {
 		t.Errorf("got %v expected an invalid format error", err)
 	}
+}
+
+// legacyStore seals the rows of a v1 store with testPincode, the way the v1
+// code did.
+func legacyStore(rows []string) string {
+	return seal(util.NewLegacyCrypto(testPincode), strings.Join(rows, "\n")+"\n")
+}
+
+// legacyRow is a row of a v1 store, its password sealed with the token of the put.
+func legacyRow(group, title string, token []byte, password string) string {
+	return strings.Join([]string{group, title,
+		seal(util.NewLegacyHMacCrypto([]byte(title), token), password),
+		"for " + title, "2019-08-18 12:31:47 +0000 UTC"}, ",")
+}
+
+func seal(crypto util.CryptoApi, content string) string {
+	encrypted, err := crypto.Encrypt([]byte(content))
+	if err != nil {
+		panic(err)
+	}
+	return base64.StdEncoding.EncodeToString(encrypted)
 }
 
 // newTestSrv gives the blank store of a fresh `mypass init`.

@@ -11,11 +11,22 @@ import (
 // maxFactorSize bounds what is read as a factor, a factor is a small file.
 const maxFactorSize = 64 << 20
 
-// ReadFromFile gives the content of a file as a factor.
+// ReadFromFile gives the content of a file as a factor. A factor is a small
+// file, an oversized one is refused rather than read whole: /dev/zero never
+// ends.
 func ReadFromFile(path string) ([]byte, error) {
-	content, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read the factor file %v: %w", path, err)
+	}
+	defer file.Close()
+
+	content, err := io.ReadAll(io.LimitReader(file, maxFactorSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read the factor file %v: %w", path, err)
+	}
+	if len(content) > maxFactorSize {
+		return nil, fmt.Errorf("%v is larger than %v bytes", path, int64(maxFactorSize))
 	}
 	return content, nil
 }

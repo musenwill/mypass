@@ -122,10 +122,11 @@ ali,支付宝,password,no describe,2019-08-18 12:31:47 +0000 UTC
 ali,淘宝,password,no describe,2019-08-18 12:31:47 +0000 UTC
 `
 
-// The same store in the v2 layout, sns are stale on purpose.
-const content = `0,tencent,qq,admin2,for qq,2019-08-18T12:31:47Z
+// The same store in the v2 layout, its records as they were written, the oldest
+// first. sns are stale on purpose.
+const content = `0,tencent,qq,admin0,for qq,2019-06-18T12:31:47Z
 0,tencent,qq,admin1,for qq,2019-07-18T12:31:47Z
-0,tencent,qq,admin0,for qq,2019-06-18T12:31:47Z
+0,tencent,qq,admin2,for qq,2019-08-18T12:31:47Z
 0,tencent,wx,admin,for wx,2019-08-18T12:31:47Z
 0,tencent,mail.qq.com,admin,for qq mail,2019-08-18T12:31:47Z
 0,ali,支付宝,password,no describe,2019-08-18T12:31:47Z
@@ -133,9 +134,9 @@ const content = `0,tencent,qq,admin2,for qq,2019-08-18T12:31:47Z
 `
 
 // Saving keeps the record order, and renumbers the accounts.
-const renumbered = `4,tencent,qq,admin2,for qq,2019-08-18T12:31:47Z
+const renumbered = `4,tencent,qq,admin0,for qq,2019-06-18T12:31:47Z
 4,tencent,qq,admin1,for qq,2019-07-18T12:31:47Z
-4,tencent,qq,admin0,for qq,2019-06-18T12:31:47Z
+4,tencent,qq,admin2,for qq,2019-08-18T12:31:47Z
 5,tencent,wx,admin,for wx,2019-08-18T12:31:47Z
 3,tencent,mail.qq.com,admin,for qq mail,2019-08-18T12:31:47Z
 1,ali,支付宝,password,no describe,2019-08-18T12:31:47Z
@@ -230,6 +231,34 @@ func TestGet(t *testing.T) {
 	exp := []string{"4", "tencent", "qq", "admin2", "for qq", "2019-08-18T12:31:47Z"}
 	if act := record.ToCsvRecord(); !compareStrs(act, exp) {
 		t.Errorf("got %v expected %v", act, exp)
+	}
+}
+
+// The latest version is the one saved last. Two saves of qq with a clock that
+// went backwards in between: the one saved last is still the latest, and `get`
+// doesn't hand out the password saved before it.
+func TestLatestIsTheOneSavedLast(t *testing.T) {
+	store, err := New("1,tencent,qq,saved-first,for qq,2026-12-27T10:00:00Z\n" +
+		"1,tencent,qq,saved-last,for qq,2026-12-27T09:59:00Z\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	record, err := store.Get("qq")
+	if err != nil || record.Password != "saved-last" {
+		t.Errorf("got %v, %v expected the password saved last", record, err)
+	}
+
+	history, err := store.GetHistory("qq")
+	if err != nil {
+		t.Error(err)
+	}
+	var got []string
+	for _, r := range history {
+		got = append(got, r.Password)
+	}
+	if exp := []string{"saved-last", "saved-first"}; !compareStrs(got, exp) {
+		t.Errorf("got %v expected %v, the saved last first", got, exp)
 	}
 }
 
@@ -377,11 +406,7 @@ func TestFilterByGroupAndTitle(t *testing.T) {
 // An account is its latest version, living in the group of that version. A
 // group it was moved out of neither lists it, nor is it a group any more.
 func TestAccountMovedToAnotherGroup(t *testing.T) {
-	store, err := New("1,tencent,qq,v2,for qq,2019-08-18T12:31:48Z\n" +
-		"1,ali,qq,v1,for qq,2019-08-18T12:31:47Z\n")
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := newMovedAccount(t)
 
 	if records, err := store.Filter("ali", ""); err != nil || len(records) != 0 {
 		t.Errorf("got %v, %v expected no account in ali, qq moved to tencent", records, err)
@@ -394,6 +419,69 @@ func TestAccountMovedToAnotherGroup(t *testing.T) {
 	history, err := store.GetHistory("qq")
 	if err != nil || len(history) != 2 {
 		t.Errorf("got %v, %v expected both versions of qq", history, err)
+	}
+}
+
+// qq was put in ali, then put again in tencent.
+func newMovedAccount(t *testing.T) Store {
+	t.Helper()
+
+	store, err := New("1,ali,qq,v1,for qq,2019-08-18T12:31:47Z\n" +
+		"1,tencent,qq,v2,for qq,2019-08-18T12:31:48Z\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+// Deleting a group takes the accounts that live in it, with all their history.
+// An account moved out of the group is left alone, one moved into it goes with
+// the versions it has elsewhere.
+func TestDeleteGroupOfMovedAccount(t *testing.T) {
+	store := newMovedAccount(t)
+
+	// no account lives in ali any more, so nothing goes
+	if act, exp := store.DeleteGroup("ali"), 0; act != exp {
+		t.Errorf("got %v records removed expected %v, qq moved out of ali", act, exp)
+	}
+	if act, exp := len(store.GetRecords()), 2; act != exp {
+		t.Errorf("got %v records expected %v", act, exp)
+	}
+
+	// qq lives in tencent, both versions go, none comes back as the latest
+	if act, exp := store.DeleteGroup("tencent"), 2; act != exp {
+		t.Errorf("got %v records removed expected %v, both versions of qq", act, exp)
+	}
+	if _, err := store.Get("qq"); err != errs.DataNotFound {
+		t.Errorf("got %v expected qq to be deleted", err)
+	}
+	if groups, err := store.ListGroups(); err != nil || len(groups) != 0 {
+		t.Errorf("got %v, %v expected no group", groups, err)
+	}
+}
+
+// The rows of a v1 store may come in any order. They are laid out by their
+// time, so the latest version is found the same way as in a v2 store.
+func TestNewLegacyOrdersByTime(t *testing.T) {
+	store, err := NewLegacy(legacyContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// legacyContent keeps the versions of qq the newest first
+	var got []string
+	for _, r := range store.GetRecords() {
+		if r.Title == "qq" {
+			got = append(got, r.Password)
+		}
+	}
+	if exp := []string{"admin0", "admin1", "admin2"}; !compareStrs(got, exp) {
+		t.Errorf("got %v expected %v, the oldest first", got, exp)
+	}
+
+	record, err := store.Get("qq")
+	if err != nil || record.Password != "admin2" {
+		t.Errorf("got %v, %v expected admin2 to be the latest", record, err)
 	}
 }
 

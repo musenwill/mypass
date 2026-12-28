@@ -37,15 +37,18 @@ type storage struct {
 }
 
 func New(content string) (Store, error) {
-	return parse(content, FromCsvRecord)
+	return parse(content, FromCsvRecord, false)
 }
 
-// NewLegacy reads the csv of a v1 store.
+// NewLegacy reads the csv of a v1 store. Its rows may come in any order, they
+// are laid out by their time, the oldest first, the way a v2 store keeps them.
 func NewLegacy(content string) (Store, error) {
-	return parse(content, FromLegacyCsvRecord)
+	return parse(content, FromLegacyCsvRecord, true)
 }
 
-func parse(content string, from func([]string) (*Record, error)) (Store, error) {
+// parse reads the csv of a store. byTime lays the records out by their time
+// first, for a store whose rows may come in any order.
+func parse(content string, from func([]string) (*Record, error), byTime bool) (Store, error) {
 	reader := csv.NewReader(strings.NewReader(content))
 
 	lines, err := reader.ReadAll()
@@ -63,6 +66,9 @@ func parse(content string, from func([]string) (*Record, error)) (Store, error) 
 	}
 
 	all := &Records{records}
+	if byTime {
+		all.Sort()
+	}
 	// the file keeps sns of its last save, line them up again in case they are stale
 	all.Renumber()
 
@@ -152,10 +158,10 @@ func (p *storage) GetBySn(sn int) (*Record, error) {
 	return latest, nil
 }
 
-// GetHistory gives all versions of an account, the newest first.
+// GetHistory gives all versions of an account, the newest first, the stored
+// order backwards, see Latest.
 func (p *storage) GetHistory(title string) ([]*Record, error) {
 	records := p.records.ByTitle(title)
-	records.Sort()
 
 	history := make([]*Record, records.Len())
 	for i, r := range records.records {

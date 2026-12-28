@@ -192,7 +192,7 @@ func get(c *cli.Context) error {
 	}
 
 	// shown with the password, so a sn that moved since the last list is seen here
-	fmt.Printf("[%v] %v/%v\n", result.Sn, result.Group, result.Title)
+	prompt("[%v] %v/%v\n", result.Sn, result.Group, result.Title)
 	if flagBool(c, flagPrint) {
 		fmt.Println(result.Password)
 		return nil
@@ -257,7 +257,7 @@ func resetKey(c *cli.Context) error {
 		return err
 	}
 
-	fmt.Println("please set your new key below")
+	prompt("please set your new key below\n")
 
 	newPincode, err := inputPincodeTwice()
 	if err != nil {
@@ -304,16 +304,32 @@ func upgrade(c *cli.Context) error {
 		return err
 	}
 
-	backup, err := srv.Upgrade(pincode, token)
+	result, err := srv.Upgrade(pincode, token)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("the store is upgraded, the v1 one is kept in %v\n", backup)
+	fmt.Printf("the store is upgraded, %v of %v records, the v1 one is kept in %v\n",
+		result.Records-len(result.Skipped), result.Records, result.Backup)
+	if len(result.Skipped) > 0 {
+		prompt("\nthese records don't open with this token, they are left out. The v1 file keeps them:\n")
+		listRecords(result.Skipped)
+	}
+	if len(result.Untext) > 0 {
+		prompt("\nthese records hold a password that isn't printable text. They are kept as they are, the way the v1 mypass gave them:\n")
+		listRecords(result.Untext)
+	}
 	// v1 derived its keys without a slow kdf, the v1 file, and its backup, is
 	// easy to brute force. The factors found there open the v2 store as well.
 	fmt.Println("the pincode and the token are the v1 ones, and v1 is easy to crack: run `mypass key` to change them")
 	return nil
+}
+
+// listRecords names records one per line, their metadata alone.
+func listRecords(records []*data.Record) {
+	for _, r := range records {
+		prompt("  %v  %v/%v\n", r.Ct.Local().Format(data.DisplayTimeFormat), r.Group, r.Title)
+	}
 }
 
 func genkey(c *cli.Context) error {

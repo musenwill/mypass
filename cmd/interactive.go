@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/howeyc/gopass"
@@ -21,10 +22,23 @@ const (
 	factorTypes = "[" + factorStr + " " + factorFile + " " + factorUrl + "]"
 )
 
+// prompt prints what is said to the user while a command runs, not a result of
+// it. It goes to stderr, so stdout carries results alone, and `get -p` gives
+// the password and nothing else.
+func prompt(format string, a ...interface{}) {
+	fmt.Fprintf(os.Stderr, format, a...)
+}
+
+// inputLine reads a line without echo. What comes with the input goes to
+// stderr too, see prompt.
+func inputLine() ([]byte, error) {
+	return gopass.GetPasswdPrompt("", false, os.Stdin, os.Stderr)
+}
+
 func inputPassword() (string, error) {
 	for {
-		fmt.Print("Enter password: ")
-		input, err := gopass.GetPasswd()
+		prompt("Enter password: ")
+		input, err := inputLine()
 		if err != nil {
 			return "", err
 		}
@@ -34,7 +48,7 @@ func inputPassword() (string, error) {
 			return password, nil
 		}
 		// an empty password opens nothing
-		fmt.Println("it can't be empty, try again")
+		prompt("it can't be empty, try again\n")
 	}
 }
 
@@ -68,9 +82,9 @@ func inputFactorTwice(name string) ([]byte, error) {
 		}
 		switch {
 		case len(first) == 0 || len(second) == 0:
-			fmt.Println("it can't be empty, try again")
+			prompt("it can't be empty, try again\n")
 		case !bytes.Equal(first, second):
-			fmt.Println("the two inputs differ, try again")
+			prompt("the two inputs differ, try again\n")
 		default:
 			return first, nil
 		}
@@ -80,8 +94,8 @@ func inputFactorTwice(name string) ([]byte, error) {
 // inputFactor asks for a factor, a pincode or a token, without echo. It returns
 // the content the factor stands for.
 func inputFactor(name string) ([]byte, error) {
-	fmt.Printf("Enter %v%v: ", name, factorTypes)
-	input, err := gopass.GetPasswd()
+	prompt("Enter %v%v: ", name, factorTypes)
+	input, err := inputLine()
 	if err != nil {
 		return nil, err
 	}

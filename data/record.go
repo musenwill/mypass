@@ -83,21 +83,22 @@ func (p *Records) Less(i, j int) bool {
 }
 
 // Sort orders from the oldest to the newest. Versions sharing a time keep their
-// stored order, so the one written last comes last.
+// stored order.
 func (p *Records) Sort() {
 	sort.SliceStable(p.records, func(i, j int) bool {
 		return p.Less(i, j)
 	})
 }
 
-// Latest is the newest record. Versions sharing a time are told apart by their
-// stored order, see Sort.
+// Latest is the newest record, the last one in the stored order. A store keeps
+// its records as they were written, so the one written last is the latest,
+// whatever the clock said at the time. A v1 store is laid out by its time when
+// it is read, see Sort.
 func (p *Records) Latest() *Record {
 	if p.Len() <= 0 {
 		return nil
 	}
 
-	p.Sort()
 	return p.records[p.Len()-1]
 }
 
@@ -220,6 +221,17 @@ func (p *Records) DeleteTitle(title string) int {
 	return p.remove(func(r *Record) bool { return r.Title == title })
 }
 
+// DeleteGroup removes the accounts that live in group, every version of them,
+// and tells how many records are gone. An account lives where its latest
+// version does: one moved out of the group stays, with the history it has
+// there, and one moved into it goes, with the versions it has elsewhere.
 func (p *Records) DeleteGroup(group string) int {
-	return p.remove(func(r *Record) bool { return r.Group == group })
+	inGroup := make(map[string]bool)
+	for _, a := range p.Accounts().records {
+		if a.Group == group {
+			inGroup[a.Title] = true
+		}
+	}
+
+	return p.remove(func(r *Record) bool { return inGroup[r.Title] })
 }
